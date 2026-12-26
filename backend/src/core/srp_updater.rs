@@ -1,15 +1,18 @@
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use rocket::futures::stream::{self, StreamExt, TryStreamExt};
+
 use crate::config::Config;
-use crate::core::esi::{ESIClient, ESIError};
+use crate::core::esi::{ESIClient, ESIError, Page};
 use crate::core::srp::{self, connection, database_error, Applied, SharedSrpState, WalletRead};
 
 /// The journal is cached by ESI for an hour and contracts for five minutes, so checking more often
 /// than this gains nothing
 const INTERVAL: Duration = Duration::from_secs(300);
-/// Stop paging past this; a corp's contract list keeps 30 days, normally one page
-const MAX_PAGES: i32 = 10;
+/// Contract pages read at the same time: a busy corp's list is long, and has to fit in TIMEOUT
+const PAGES_AT_ONCE: usize = 5;
 /// For each SeAT or ESI step of a check; see `within`
 const TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -160,56 +163,56 @@ impl SrpUpdater {
     }
 }
 
-/// Whether to fetch another page. Hitting MAX_PAGES with pages left is an error: the payments on
-/// the pages not read would otherwise show as unpaid while the check looked healthy.
-fn more_pages(page: i32, pages: i32, what: &str) -> Result<bool, String> {
-    if page >= pages {
-        Ok(false)
-    } else if page >= MAX_PAGES {
-        Err(format!(
-            "The {} has more than {} pages, more than the check reads, so some payments would be \
-            missed. Tell the waitlist maintainers.",
-            what, MAX_PAGES
-        ))
-    } else {
-        Ok(true)
-    }
-}
-
-/// Pages through `path` until the last page, or until `done` says a page is enough. Also returns
-/// when ESI produced the data, from the first page.
-async fn fetch_pages<T: serde::de::DeserializeOwned>(
+async fn get_page<T: serde::de::DeserializeOwned>(
     esi: &ESIClient,
     path: &str,
     token: &str,
     what: &str,
+    page: i32,
+) -> Result<Page<Vec<T>>, String> {
+    esi.get_page(path, token, page)
+        .await
+        .map_err(|e| describe_esi_error(what, e))
+}
+
+/// Joins the pages of a newest-first list, one at a time, until the last or until `done` says a
+/// page is enough. The newest entries are on the first page, so its age is the list's age.
+async fn pages_until<T, F>(
+    get: impl Fn(i32) -> F,
     done: impl Fn(&[T]) -> bool,
-) -> Result<(Vec<T>, Option<i64>), String> {
-    let mut all = Vec::new();
-    let mut produced_at = None;
-    for page in 1.. {
-        let fetched = esi
-            .get_page::<Vec<T>>(path, token, page)
-            .await
-            .map_err(|e| describe_esi_error(what, e))?;
-        // The newest entries are on the first page, so its age is the data's age
-        if page == 1 {
-            produced_at = fetched.last_modified;
-            if produced_at.is_none() {
-                warn!(
-                    "ESI sent no usable Last-Modified for the {}; the fleet page will show \
-                    unpaid members as Checking",
-                    what
-                );
-            }
-        }
-        let enough = done(&fetched.body);
-        all.extend(fetched.body);
-        if enough || !more_pages(page, fetched.pages, what)? {
-            break;
-        }
+) -> Result<Page<Vec<T>>, String>
+where
+    F: Future<Output = Result<Page<Vec<T>>, String>>,
+{
+    let mut list = get(1).await?;
+    let mut enough = done(&list.body);
+    let mut page = 1;
+    while !enough && page < list.pages {
+        page += 1;
+        let next = get(page).await?.body;
+        enough = done(&next);
+        list.body.extend(next);
     }
-    Ok((all, produced_at))
+    Ok(list)
+}
+
+/// Joins every page of a list in no known order, PAGES_AT_ONCE at a time. Any page may hold the
+/// newest entries, so the list is as old as its oldest page.
+async fn all_pages<T, F>(get: impl Fn(i32) -> F) -> Result<Page<Vec<T>>, String>
+where
+    F: Future<Output = Result<Page<Vec<T>>, String>>,
+{
+    let mut list = get(1).await?;
+    let rest: Vec<_> = stream::iter(2..=list.pages)
+        .map(get)
+        .buffered(PAGES_AT_ONCE)
+        .try_collect()
+        .await?;
+    for next in rest {
+        list.last_modified = srp::older(list.last_modified, next.last_modified);
+        list.body.extend(next.body);
+    }
+    Ok(list)
 }
 
 async fn fetch(
@@ -276,32 +279,41 @@ async fn read_wallet(
 
     let now = chrono::Utc::now().timestamp();
 
-    let (journal, journal_as_of) = fetch_pages(
-        esi,
-        &format!(
-            "/corporations/{}/wallets/{}/journal",
-            conn.corporation_id, rule.division
-        ),
-        &token,
-        "wallet journal",
-        |page| srp::journal_page_reaches_past_window(page, now, &rule),
-    )
-    .await?;
-    let (contracts, contracts_as_of) = fetch_pages(
-        esi,
-        &format!("/corporations/{}/contracts", conn.corporation_id),
-        &token,
-        "contract list",
-        |_: &[srp::Contract]| false,
+    let journal_path = format!(
+        "/corporations/{}/wallets/{}/journal",
+        conn.corporation_id, rule.division
+    );
+    let journal = pages_until(
+        |page| get_page(esi, &journal_path, &token, "wallet journal", page),
+        |entries| srp::journal_page_reaches_past_window(entries, now, &rule),
     )
     .await?;
 
+    // ESI can't filter contracts by date and doesn't document their order, so a page of old ones
+    // doesn't mean the rest are old too: read them all (it keeps about 30 days)
+    let contracts_path = format!("/corporations/{}/contracts", conn.corporation_id);
+    let contracts =
+        all_pages(|page| get_page(esi, &contracts_path, &token, "contract list", page)).await?;
+    // ESI's rate limit allows about 100 pages a check
+    info!(
+        "SRP check of corp {} read {} contract pages",
+        conn.corporation_id, contracts.pages
+    );
+
+    let data_as_of = srp::older(journal.last_modified, contracts.last_modified);
+    if data_as_of.is_none() {
+        warn!(
+            "ESI sent no usable Last-Modified for the wallet journal or contract list; the fleet \
+            page will show unpaid members as Checking"
+        );
+    }
+
     Ok(WalletRead {
         paid: srp::merge(
-            srp::paid_from_journal(&journal, now, &rule),
-            srp::paid_from_contracts(&contracts, conn.corporation_id, now, &rule),
+            srp::paid_from_journal(&journal.body, now, &rule),
+            srp::paid_from_contracts(&contracts.body, conn.corporation_id, now, &rule),
         ),
-        data_as_of: srp::older(journal_as_of, contracts_as_of),
+        data_as_of,
     })
 }
 
@@ -341,17 +353,41 @@ fn describe_esi_error(what: &str, error: ESIError) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn pages_until_the_last() {
-        assert_eq!(more_pages(1, 3, "x"), Ok(true));
-        assert_eq!(more_pages(3, 3, "x"), Ok(false));
-        assert_eq!(more_pages(1, 1, "x"), Ok(false));
+    /// Page `page` of `pages`, holding just its own number and produced at 1000 minus it
+    async fn numbered(page: i32, pages: i32) -> Result<Page<Vec<i32>>, String> {
+        assert!(page <= pages, "read page {} of {}", page, pages);
+        Ok(Page {
+            body: vec![page],
+            pages,
+            last_modified: Some(1000 - i64::from(page)),
+        })
     }
 
-    #[test]
-    fn running_out_of_pages_is_an_error() {
-        assert!(more_pages(MAX_PAGES, MAX_PAGES + 1, "contract list").is_err());
-        assert_eq!(more_pages(MAX_PAGES, MAX_PAGES, "contract list"), Ok(false));
+    #[rocket::async_test]
+    async fn reads_every_page_of_a_long_list() {
+        let list = all_pages(|page| numbered(page, 63)).await.unwrap();
+        assert_eq!(list.body, (1..=63).collect::<Vec<_>>());
+        assert_eq!(list.last_modified, Some(1000 - 63));
+        assert_eq!(all_pages(|p| numbered(p, 1)).await.unwrap().body, [1]);
+    }
+
+    #[rocket::async_test]
+    async fn one_failed_page_fails_the_list() {
+        let list = all_pages(|page| async move {
+            match page {
+                12 => Err("page 12".to_string()),
+                _ => numbered(page, 20).await,
+            }
+        });
+        assert_eq!(list.await.err(), Some("page 12".to_string()));
+    }
+
+    #[rocket::async_test]
+    async fn stops_at_the_page_that_is_enough() {
+        let list = pages_until(|p| numbered(p, 20), |body| body.contains(&12)).await;
+        assert_eq!(list.unwrap().body, (1..=12).collect::<Vec<_>>());
+        let all = pages_until(|p| numbered(p, 3), |_| false).await.unwrap();
+        assert_eq!((all.body, all.last_modified), (vec![1, 2, 3], Some(999)));
     }
 
     #[test]
